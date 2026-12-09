@@ -21,7 +21,8 @@ const fmtTime = (ts) => {
   if (!ts) return '';
   try {
     const d = new Date(ts);
-    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true });
   } catch {
     return '';
   }

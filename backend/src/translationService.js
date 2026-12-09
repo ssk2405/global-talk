@@ -21,6 +21,7 @@ async function detectLanguage(text) {
   } catch (err) {
     console.error("❌ detectLanguage error:", err.message);
     return "en";
+
   }
 }
 
