@@ -145,12 +145,14 @@ export default function ChatWindow({ socket, name, room, lang, onLangChange, con
       rawHistory.current = hist;
       setMessages(
         hist.map(h => ({
+          _id: h._id ? h._id.toString() : null,  // MongoDB ObjectId as string
           from: h.from,
           originalText: h.originalText,
           translatedText: (h.translations && h.translations[lang]) || h.originalText,
           sourceLang: h.sourceLang,
           targetLang: lang,
-          timestamp: h.createdAt
+          timestamp: h.createdAt,
+          reactions: h.reactions || {},
         }))
       );
       setTimeout(() => scrollToBottom(), 120);
@@ -178,12 +180,24 @@ export default function ChatWindow({ socket, name, room, lang, onLangChange, con
       setParticipants(users);
     });
 
+    // Real-time reaction updates — match by MongoDB _id (string)
+    socket.on('reactionUpdate', ({ messageId, reactions }) => {
+      setMessages(prev =>
+        prev.map(m =>
+          m._id === messageId
+            ? { ...m, reactions: reactions || {} }
+            : m
+        )
+      );
+    });
+
     return () => {
       socket.off('system');
       socket.off('message');
       socket.off('history');
       socket.off('typing');
       socket.off('roomUsers');
+      socket.off('reactionUpdate');
       // Clear all pending typing timers on unmount / effect re-run
       Object.values(typingTimers.current).forEach(clearTimeout);
       typingTimers.current = {};
@@ -221,7 +235,7 @@ export default function ChatWindow({ socket, name, room, lang, onLangChange, con
           const raw = rawHistory.current.find(h => h.createdAt === m.timestamp);
           if (!raw) return m;
           return {
-            ...m,
+            ...m,                 // preserves _id, timestamp, reactions, from, etc.
             translatedText: (raw.translations && raw.translations[lang]) || raw.originalText,
             targetLang: lang,
           };
@@ -259,6 +273,15 @@ export default function ChatWindow({ socket, name, room, lang, onLangChange, con
       messagesRef.current.scrollTop = messagesRef.current.scrollHeight;
     });
   }
+
+  // ── Emoji reactions ──────────────────────────────────────────────────────
+  function handleReact(messageId, emoji) {
+    // messageId is the MongoDB _id string.
+    // Guard: reactions are unavailable when running without MongoDB (_id is null).
+    if (!messageId) return;
+    socket.emit('toggleReaction', { messageId, emoji });
+  }
+  // ────────────────────────────────────────────────────────────────────────
 
   // ── Leave room ───────────────────────────────────────────────────────────
   function confirmLeave() {
@@ -469,7 +492,12 @@ export default function ChatWindow({ socket, name, room, lang, onLangChange, con
                   {m.system ? (
                     <div className="text-center text-xs text-muted py-0.5">{m.text}</div>
                   ) : (
-                    <MessageBubble message={m} showOriginal={showOriginal} />
+                    <MessageBubble
+                      message={m}
+                      showOriginal={showOriginal}
+                      currentUser={name}
+                      onReact={handleReact}
+                    />
                   )}
                 </React.Fragment>
               );

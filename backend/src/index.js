@@ -17,14 +17,32 @@ const io = new Server(server, { cors: { origin: '*' } });
 
 const PORT = process.env.PORT || 5000;
 
-// Connect MongoDB if URI present
-if (process.env.MONGO_URI) {
-  mongoose.connect(process.env.MONGO_URI, { useNewUrlParser: true, useUnifiedTopology: true })
-    .then(() => console.log('MongoDB connected'))
-    .catch(err => console.error('MongoDB connection error', err));
+// ── MongoDB connection ───────────────────────────────────────────────────────
+// useNewUrlParser and useUnifiedTopology were removed in Mongoose 6+.
+// They are no longer accepted options — passing them triggers deprecation
+// warnings. The URI is validated without logging it to avoid leaking credentials.
+if (!process.env.MONGO_URI) {
+  console.warn('⚠️  MONGO_URI not set in .env — running without persistence. Messages will not be saved.');
+  server.listen(PORT, () => console.log(`🚀 Server listening on port ${PORT}`));
 } else {
-  console.log('MONGO_URI not set — running without persistence');
+  console.log('⏳ Connecting to MongoDB Atlas…');
+  mongoose
+    .connect(process.env.MONGO_URI)
+    .then(() => {
+      console.log('✅ MongoDB Atlas connected successfully');
+      // Start accepting connections only after the DB is ready
+      server.listen(PORT, () => console.log(`🚀 Server listening on port ${PORT}`));
+    })
+    .catch(err => {
+      console.error('❌ MongoDB connection failed:', err.message);
+      console.error('   Check your MONGO_URI, Atlas IP allowlist, and network connectivity.');
+      // Start the server anyway so the app is still usable without persistence
+      server.listen(PORT, () =>
+        console.log(`🚀 Server listening on port ${PORT} (running WITHOUT database — connection failed)`)
+      );
+    });
 }
+// ────────────────────────────────────────────────────────────────────────────
 
 // Health route
 app.get('/', (req, res) => res.send('GlobalTalk backend is running'));
@@ -128,7 +146,26 @@ io.on('connection', (socket) => {
     if (process.env.MONGO_URI) {
       try {
         const history = await Message.find({ room }).sort({ createdAt: 1 }).limit(200);
-        socket.emit('history', history);
+        // Serialise Mongoose Map reactions to plain objects for transmission
+        const serialised = history.map(h => {
+          const reactionsObj = {};
+          if (h.reactions) {
+            for (const [k, v] of h.reactions.entries()) {
+              if (v && v.length > 0) reactionsObj[k] = v;
+            }
+          }
+          return {
+            _id: h._id,
+            room: h.room,
+            from: h.from,
+            originalText: h.originalText,
+            sourceLang: h.sourceLang,
+            translations: h.translations,
+            createdAt: h.createdAt,
+            reactions: reactionsObj,
+          };
+        });
+        socket.emit('history', serialised);
       } catch (e) {
         console.error('History fetch failed:', e.message);
       }
@@ -157,6 +194,64 @@ io.on('connection', (socket) => {
 
     // Push the updated participant list to everyone in the room
     emitParticipants(room);
+  });
+
+  socket.on('toggleReaction', async ({ messageId, emoji }) => {
+    // ── Validation ──────────────────────────────────────────────────────────
+    const { room, name } = socket.data || {};
+    if (!room || !name) return;
+
+    // messageId is a MongoDB ObjectId string
+    if (!messageId || typeof messageId !== 'string' || messageId.length !== 24) return;
+
+    // Whitelist the 7 allowed emoji to prevent arbitrary string injection
+    const ALLOWED_EMOJI = ['❤️', '😂', '👍', '🔥', '😮', '😢', '🎉'];
+    if (!ALLOWED_EMOJI.includes(emoji)) return;
+
+    // Validate the socket is a member of this room
+    if (!roomUsers[room]?.[socket.id]) return;
+    // ────────────────────────────────────────────────────────────────────────
+
+    const reactionKey = `reactions.${emoji}`;
+
+    // Find the target message by _id — also verify it belongs to this room
+    const msg = await Message.findOne({ _id: messageId, room }).catch(e => {
+      console.error('toggleReaction findOne error:', e.message);
+      return null;
+    });
+    if (!msg) return;
+
+    // Determine whether the user has already reacted with this emoji
+    const existing = msg.reactions?.get(emoji) || [];
+    const hasReacted = existing.includes(name);
+
+    // Toggle: $pull removes, $addToSet adds (both are atomic and idempotent)
+    const update = hasReacted
+      ? { $pull:     { [reactionKey]: name } }
+      : { $addToSet: { [reactionKey]: name } };
+
+    const updated = await Message.findOneAndUpdate(
+      { _id: messageId, room },
+      update,
+      { new: true }
+    ).catch(e => {
+      console.error('toggleReaction update error:', e.message);
+      return null;
+    });
+    if (!updated) return;
+
+    // Convert Mongoose Map to a plain object for socket transmission
+    const reactionsObj = {};
+    if (updated.reactions) {
+      for (const [k, v] of updated.reactions.entries()) {
+        if (v && v.length > 0) reactionsObj[k] = v;
+      }
+    }
+
+    io.to(room).emit('reactionUpdate', {
+      messageId,          // ObjectId string — matches message._id on frontend
+      reactions: reactionsObj,
+    });
   });
 
   socket.on('leaveRoom', () => {
@@ -197,22 +292,34 @@ io.on('connection', (socket) => {
     if (!text || typeof text !== 'string' || !text.trim()) return;
 
     const from = socket.data?.name || 'Anon';
-    let sourceLang = 'auto';
+    let sourceLang = 'en';
 
     try {
-      sourceLang = await detectLanguage(text);
+      const detected = await detectLanguage(text);
+      // Normalise to string — guard against the Google Translate API returning
+      // an array (e.g. ["en"]) instead of a plain string when the response
+      // shape varies. Array.isArray check flattens one or two nesting levels.
+      if (typeof detected === 'string' && detected.trim()) {
+        sourceLang = detected.trim();
+      } else if (Array.isArray(detected)) {
+        const inner = Array.isArray(detected[0]) ? detected[0][0] : detected[0];
+        sourceLang = (typeof inner === 'string' && inner.trim()) ? inner.trim() : 'en';
+      }
     } catch (e) {
       console.error('Language detection failed:', e.message);
+      // sourceLang stays 'en'
     }
 
     const clients = await io.in(room).fetchSockets();
     const targetLangs = [...new Set(clients.map(c => c.data.preferredLang || sourceLang))];
 
-    // Translate once per unique language
+    // Translate once per unique language.
+    // Skip translation when target equals source (send original text directly).
     const translations = {};
     for (const lang of targetLangs) {
-      if (!lang || lang === sourceLang) translations[lang] = text;
-      else {
+      if (!lang || lang === sourceLang) {
+        translations[lang] = text;
+      } else {
         try {
           translations[lang] = await translateText(text, lang);
         } catch (e) {
@@ -224,10 +331,12 @@ io.on('connection', (socket) => {
 
     const timestamp = Date.now();
 
-    // Save original + translations to DB
+    // Save original + translations to DB and capture the generated _id
+    let messageId = null;
     if (process.env.MONGO_URI) {
       try {
-        await Message.create({ room, from, originalText: text, sourceLang, translations, createdAt: timestamp });
+        const saved = await Message.create({ room, from, originalText: text, sourceLang, translations, createdAt: timestamp });
+        messageId = saved._id.toString(); // ObjectId → string for socket transmission
       } catch (e) { console.error('Save message failed:', e.message); }
     }
 
@@ -241,6 +350,8 @@ io.on('connection', (socket) => {
         sourceLang,
         targetLang: lang,
         timestamp,
+        _id: messageId,  // null when running without MongoDB; reactions are disabled in that case
+        reactions: {},
       });
     }
   });
@@ -266,4 +377,4 @@ io.on('connection', (socket) => {
   });
 });
 
-server.listen(PORT, () => console.log(`Server listening on ${PORT}`));
+// (server.listen is called inside the MongoDB connection block above)
